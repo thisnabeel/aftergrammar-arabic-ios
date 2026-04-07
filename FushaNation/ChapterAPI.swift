@@ -35,7 +35,9 @@ enum ChapterAPI {
     static func fetchChapterTree(languageID: Int = APIConfiguration.readerLanguageID) async throws -> [ChapterNode] {
         let url = URL(string: "/languages/\(languageID)/chapters", relativeTo: APIConfiguration.baseURL)!
         var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ChapterAPIError.invalidResponse }
         guard (200 ... 299).contains(http.statusCode) else { throw ChapterAPIError.httpStatus(http.statusCode) }

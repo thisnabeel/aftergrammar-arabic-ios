@@ -1,3 +1,4 @@
+import PostHog
 import StoreKit
 import SwiftUI
 
@@ -105,6 +106,10 @@ struct PaywallView: View {
             }
         }
         .environment(\.layoutDirection, .leftToRight)
+        .onAppear {
+            // PostHog: Track paywall view
+            PostHogSDK.shared.capture("paywall_viewed")
+        }
         .task {
             await subscriptionStore.loadProducts()
         }

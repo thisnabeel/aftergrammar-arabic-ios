@@ -7,14 +7,34 @@
 
 import SwiftUI
 import UIKit
+import PostHog
+
+enum PostHogEnv: String {
+    case projectToken = "POSTHOG_PROJECT_TOKEN"
+    case host = "POSTHOG_HOST"
+
+    var value: String {
+        guard let value = ProcessInfo.processInfo.environment[rawValue] else {
+            fatalError("Set \(rawValue) in the Xcode scheme environment variables.")
+        }
+        return value
+    }
+}
 
 @main
 struct FushaNationApp: App {
     @StateObject private var appSettings = AppSettings()
     @StateObject private var subscriptionStore = SubscriptionStore()
+    @StateObject private var bookmarksStore = LocalBookmarksStore()
 
     init() {
         ArabicTypography.ensureRegistered()
+
+        guard !XcodeHostEnvironment.isSwiftUIPreviewHost else { return }
+
+        let config = PostHogConfig(apiKey: PostHogEnv.projectToken.value, host: PostHogEnv.host.value)
+        config.captureApplicationLifecycleEvents = true
+        PostHogSDK.shared.setup(config)
 
         let softRose = UIColor(red: 248 / 255, green: 230 / 255, blue: 235 / 255, alpha: 1)
         let titleColor = UIColor(white: 0.12, alpha: 1)
@@ -44,6 +64,7 @@ struct FushaNationApp: App {
             .tint(AppTheme.accentBlue)
             .environmentObject(appSettings)
             .environmentObject(subscriptionStore)
+            .environmentObject(bookmarksStore)
         }
     }
 }

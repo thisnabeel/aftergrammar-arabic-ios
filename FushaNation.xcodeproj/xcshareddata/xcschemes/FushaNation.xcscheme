@@ -50,6 +50,18 @@
             ReferencedContainer = "container:FushaNation.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
+      <EnvironmentVariables>
+         <EnvironmentVariable
+            key = "POSTHOG_PROJECT_TOKEN"
+            value = "phc_twxmyszByg2UyPneagVVMNm4gxWVSidCwFxqyZPnkpnT"
+            isEnabled = "YES">
+         </EnvironmentVariable>
+         <EnvironmentVariable
+            key = "POSTHOG_HOST"
+            value = "https://us.i.posthog.com"
+            isEnabled = "YES">
+         </EnvironmentVariable>
+      </EnvironmentVariables>
       <StoreKitConfigurationFileReference
          identifier = "../../FushaNation/FushaNation.storekit">
       </StoreKitConfigurationFileReference>

@@ -1,3 +1,4 @@
+import PostHog
 import SwiftUI
 import UIKit
 
@@ -13,8 +14,11 @@ struct ChapterReaderView: View {
     @State private var isLoading = true
     @State private var topTab: ReaderTopTab = .layers
     @StateObject private var recordingsStore: LocalRecordingsStore
+    @EnvironmentObject private var bookmarksStore: LocalBookmarksStore
     @StateObject private var recorder = AudioRecorderController()
     @State private var recordingsSheetPresented = false
+    @State private var bookmarksSheetPresented = false
+    @State private var bookmarkSavedToastText: String?
     @State private var listNudgeToken: Int = 0
     @State private var micAlertPresented = false
 
@@ -33,19 +37,28 @@ struct ChapterReaderView: View {
     @State private var selectedSublayerName: String?
     /// Controls whether the Record controls row is expanded for the Record tab.
     @State private var isRecordControlsExpanded = false
+    /// At most one layer row is “open” at a time: its hint (if any) is shown and the block bar (if any) matches this id.
+    @State private var selectedChapterLayerItemId: Int?
+    /// When opening the reader from a bookmark (e.g. books list), expand this layer item after load.
+    let initialSelectedLayerItemId: Int?
 
-    init(chapterId: Int, breadcrumbTitles: [String] = [], listContextTitle: String = "") {
+    init(
+        chapterId: Int,
+        breadcrumbTitles: [String] = [],
+        listContextTitle: String = "",
+        initialSelectedLayerItemId: Int? = nil
+    ) {
         self.chapterId = chapterId
         self.breadcrumbTitles = breadcrumbTitles
         self.listContextTitle = listContextTitle
+        self.initialSelectedLayerItemId = initialSelectedLayerItemId
         _recordingsStore = StateObject(wrappedValue: LocalRecordingsStore(chapterId: chapterId))
     }
 
     var body: some View {
         Group {
             if isLoading {
-                ProgressView("Loading chapter…")
-                    .tint(AppTheme.forestGreen)
+                elegantLoadingView
             } else if let loadError {
                 ContentUnavailableView(
                     "Couldn’t load chapter",
@@ -81,9 +94,16 @@ struct ChapterReaderView: View {
                                 isRecording: recorder.state == .recording,
                                 listNudgeToken: $listNudgeToken,
                                 onToggleRecording: {
+                                    let wasRecording = recorder.state == .recording
                                     recorder.toggleRecording { saved in
                                         recordingsStore.add(saved, chapterId: chapterId)
                                         listNudgeToken += 1
+                                    }
+                                    if !wasRecording {
+                                        // PostHog: Track recording start
+                                        PostHogSDK.shared.capture("recording_started", properties: [
+                                            "chapter_id": chapterId,
+                                        ])
                                     }
                                 },
                                 onOpenList: { recordingsSheetPresented = true }
@@ -113,6 +133,7 @@ struct ChapterReaderView: View {
                         // Always keep the chapter visible + scrollable under the fixed rows.
                         chapterBodyContent(detail)
                             .environment(\.layoutDirection, contentLayoutDirection(for: detail.language))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                             .padding(.top, 4)
                             .simultaneousGesture(
                                 TapGesture().onEnded { contentFontBarDismiss?() }
@@ -125,7 +146,20 @@ struct ChapterReaderView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(screenBackground)
-        .fushaNavigationTitle(ancestors: breadcrumbTitles, title: navigationBarTitle)
+        .overlay(alignment: .bottom) {
+            if let bookmarkSavedToastText {
+                BookmarkSavedToast(text: bookmarkSavedToastText)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: bookmarkSavedToastText != nil)
+        .fushaNavigationTitle(
+            ancestors: breadcrumbTitles,
+            title: navigationBarTitle,
+            onOpenBookmarks: { bookmarksSheetPresented = true }
+        )
         .onChange(of: recorder.state) { _, newValue in
             if newValue == .permissionDenied {
                 micAlertPresented = true
@@ -148,6 +182,15 @@ struct ChapterReaderView: View {
                     }
             }
         }
+        .sheet(isPresented: $bookmarksSheetPresented) {
+            NavigationStack {
+                BookmarksSheetView(store: bookmarksStore) { bookmark in
+                    topTab = .layers
+                    selectedChapterLayerItemId = bookmark.chapterLayerItemId
+                    bookmarksSheetPresented = false
+                }
+            }
+        }
         .sheet(item: $activeQuiz) { quiz in
             QuizModalView(quiz: quiz)
         }
@@ -159,6 +202,11 @@ struct ChapterReaderView: View {
             await load()
         }
         .onChange(of: topTab) { _, newTab in
+            // PostHog: Track tab change
+            PostHogSDK.shared.capture("chapter_tab_changed", properties: [
+                "chapter_id": chapterId,
+                "tab": newTab.rawValue,
+            ])
             guard newTab == .quiz else { return }
             Task {
                 await loadQuizzesForDefaultLayerIfNeeded()
@@ -176,6 +224,39 @@ struct ChapterReaderView: View {
             if done, !quizHasQuestions, topTab == .quiz {
                 topTab = .layers
             }
+        }
+    }
+
+    private var elegantLoadingView: some View {
+        ZStack {
+            screenBackground
+                .ignoresSafeArea()
+
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.regular)
+                    .tint(AppTheme.forestGreen)
+
+                Text("Loading chapter")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(AppTheme.textPrimary)
+
+                Text("Preparing your reading experience...")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(AppTheme.textSecondary)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.9))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.05), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 16, x: 0, y: 8)
+            .padding(.horizontal, 32)
         }
     }
 
@@ -250,6 +331,13 @@ struct ChapterReaderView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(screenBackground)
+        .onAppear {
+            // PostHog: Track premium gate hit
+            PostHogSDK.shared.capture("premium_gate_hit", properties: [
+                "chapter_id": chapterId,
+                "chapter_title": listContextTitle,
+            ])
+        }
     }
 
     private var navigationBarTitle: String {
@@ -290,20 +378,56 @@ struct ChapterReaderView: View {
     @ViewBuilder
     private func defaultLayerScroll(_ detail: ChapterDetailResponse) -> some View {
         if let layer = Self.pickDefaultLayer(from: detail.chapterLayers) {
-            ScrollView {
-                DefaultLayerContentView(items: layer.chapterLayerItems, sublayerSelection: selectedSublayerName)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(readerCardBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(readerCardStroke, lineWidth: 1)
+            let selectedItem = layer.chapterLayerItems.first { $0.id == selectedChapterLayerItemId }
+            let blockTiles = selectedItem?.displayableBlockTilesWithSource() ?? []
+            // Bar only when something is expanded and that item has vocabulary blocks.
+            let showBlockBar = selectedChapterLayerItemId != nil
+                && selectedItem?.hasDisplayableChapterBlocks == true
+                && !blockTiles.isEmpty
+
+            // VStack (not safeAreaInset) so the scroll area actually shrinks when the bar is shown—content is not drawn underneath.
+            VStack(spacing: 0) {
+                ScrollView {
+                    DefaultLayerContentView(
+                        items: layer.chapterLayerItems,
+                        sublayerSelection: selectedSublayerName,
+                        selectedLayerItemId: $selectedChapterLayerItemId
                     )
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 8)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(readerCardBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(readerCardStroke, lineWidth: 1)
+                        )
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 8)
+                }
+                .scrollContentBackground(.hidden)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if showBlockBar {
+                    ChapterLayerBlockBottomBar(
+                        tiles: blockTiles,
+                        isBookmarked: { tile in
+                            guard let selectedItem else { return false }
+                            return isBlockBookmarked(tile: tile, item: selectedItem)
+                        },
+                        onToggleBookmark: { tile in
+                            guard let selectedItem else { return }
+                            toggleBookmark(
+                                for: selectedItem,
+                                tile: tile,
+                                sublayerSelection: selectedSublayerName
+                            )
+                        }
+                    )
+                        .id(selectedChapterLayerItemId ?? -1)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
-            .scrollContentBackground(.hidden)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ContentUnavailableView(
                 "No layer",
@@ -329,10 +453,69 @@ struct ChapterReaderView: View {
         colorScheme == .dark ? Color.white.opacity(0.15) : AppTheme.readerCardStroke
     }
 
+    private func isBlockBookmarked(tile: ChapterLayerBlockTileSource, item: ChapterLayerItem) -> Bool {
+        let itemId = tile.chapterLayerItemId ?? item.id
+        return bookmarksStore.contains(
+            chapterId: chapterId,
+            chapterLayerItemId: itemId,
+            blockId: tile.blockId,
+            rowIndexInBlock: tile.rowIndexInBlock,
+            termArabic: tile.main
+        )
+    }
+
+    private func toggleBookmark(
+        for item: ChapterLayerItem,
+        tile: ChapterLayerBlockTileSource,
+        sublayerSelection: String?
+    ) {
+        let itemId = tile.chapterLayerItemId ?? item.id
+        let bookmark = LocalBookmark(
+            id: UUID(),
+            chapterId: chapterId,
+            chapterLayerBlockId: tile.blockId,
+            chapterLayerBlockRowIndex: tile.rowIndexInBlock,
+            chapterLayerItemId: itemId,
+            termArabic: tile.main,
+            termEnglish: tile.sub,
+            contextSnippet: plainTextBookmarkLayerLine(from: item.resolvedBody(sublayerSelection: sublayerSelection)),
+            savedAt: Date()
+        )
+        let didSave = bookmarksStore.toggle(bookmark, chapterId: chapterId)
+        selectedChapterLayerItemId = item.id
+        showBookmarkToggleFeedback(label: tile.main, didSave: didSave)
+    }
+
+    private func showBookmarkToggleFeedback(label: String, didSave: Bool) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if didSave {
+            bookmarkSavedToastText = trimmed.isEmpty ? "Bookmark saved" : "Saved: \(trimmed)"
+        } else {
+            bookmarkSavedToastText = trimmed.isEmpty ? "Bookmark removed" : "Removed: \(trimmed)"
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_300_000_000)
+            if bookmarkSavedToastText != nil {
+                bookmarkSavedToastText = nil
+            }
+        }
+    }
+
+    /// Full chapter layer item line for bookmark cards (generous cap for UserDefaults).
+    private func plainTextBookmarkLayerLine(from html: String) -> String? {
+        let normalized = HTMLPlainText.from(html)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+        return String(normalized.prefix(4_000))
+    }
+
     private func load() async {
         isLoading = true
         isLoadingMoreItems = false
         loadError = nil
+        selectedChapterLayerItemId = nil
         layerQuizzes = []
         quizzesFetchCompleted = false
         quizzesErrorMessage = nil
@@ -353,6 +536,13 @@ struct ChapterReaderView: View {
                 isRecordControlsExpanded = false
             }
             isLoading = false
+
+            // PostHog: Track chapter opened
+            PostHogSDK.shared.capture("chapter_opened", properties: [
+                "chapter_id": chapterId,
+                "chapter_title": merged.chapter.title,
+                "chapter_tier": merged.chapter.tier ?? "free",
+            ])
 
             Task {
                 await loadQuizzesForDefaultLayerIfNeeded()
@@ -399,6 +589,9 @@ struct ChapterReaderView: View {
             return
         }
         isLoading = false
+        if let initial = initialSelectedLayerItemId {
+            selectedChapterLayerItemId = initial
+        }
     }
 
     private func uniqueSublayerNames(in detail: ChapterDetailResponse) -> [String] {
@@ -486,6 +679,7 @@ struct ChapterReaderView: View {
             subById[s.id] = s
         }
         let mergedSubs = subById.values.sorted { $0.id < $1.id }
+        let mergedBlocks = incoming.chapterLayerBlocks.isEmpty ? existing.chapterLayerBlocks : incoming.chapterLayerBlocks
         return ChapterLayerItem(
             id: incoming.id,
             chapterLayerId: incoming.chapterLayerId,
@@ -493,7 +687,8 @@ struct ChapterReaderView: View {
             style: incoming.style,
             hint: incoming.hint,
             position: incoming.position,
-            subLayerItems: mergedSubs
+            subLayerItems: mergedSubs,
+            chapterLayerBlocks: mergedBlocks
         )
     }
 
@@ -550,6 +745,13 @@ struct ChapterReaderView: View {
         #if DEBUG
         print("🎮 start quiz tapped: picked quiz id=\(picked.id) title=\(picked.title ?? "<nil>") questions=\(picked.layerQuizQuestions.count)")
         #endif
+        // PostHog: Track quiz start
+        PostHogSDK.shared.capture("quiz_started", properties: [
+            "chapter_id": chapterId,
+            "quiz_id": picked.id,
+            "quiz_title": picked.title ?? "",
+            "question_count": picked.layerQuizQuestions.count,
+        ])
         activeQuiz = picked
     }
 
@@ -993,11 +1195,14 @@ private struct QuizModalView: View {
                 } else {
                     let q = questions[min(index, questions.count - 1)]
                     ScrollView {
-                        VStack(alignment: .trailing, spacing: 16) {
-                            VStack(alignment: .trailing, spacing: 8) {
+                        // Use explicit trailing alignment (not only `.environment(\.layoutDirection, .rightToLeft)`)
+                        // so Arabic question and choices stay visually right-aligned in the sheet.
+                        VStack(alignment: .leading, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 8) {
                                 Text("Question \(index + 1) of \(questions.count)")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(Color.secondary)
+                                    .multilineTextAlignment(.trailing)
                                     .frame(maxWidth: .infinity, alignment: .trailing)
 
                                 if let original = q.original, !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1009,13 +1214,14 @@ private struct QuizModalView: View {
                                 }
                             }
 
-                            VStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 10) {
                                 ForEach(answers(for: q)) { a in
                                     answerRow(questionID: q.id, answer: a)
                                 }
                             }
                         }
                         .padding(16)
+                        .environment(\.layoutDirection, .leftToRight)
                     }
                 }
             }
@@ -1032,7 +1238,6 @@ private struct QuizModalView: View {
                     .background(.ultraThinMaterial)
             }
         }
-        .environment(\.layoutDirection, .rightToLeft)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .task(id: quiz.id) {
@@ -1050,7 +1255,7 @@ private struct QuizModalView: View {
         }
     }
 
-    private static let autoAdvanceSeconds: Double = 3
+    private static let autoAdvanceSeconds: Double = 2
 
     private func cancelAutoAdvanceTimer() {
         autoAdvanceTask?.cancel()
@@ -1227,20 +1432,20 @@ private struct QuizModalView: View {
         Button {
             selectedAnswerIDByQuestionID[questionID] = answer.id
         } label: {
-            HStack(spacing: 10) {
-                // In RTL, keep the indicator on the left and text pinned right.
+            // LTR row: radio on the left, Arabic answer text right-aligned in the remaining width.
+            HStack(alignment: .center, spacing: 10) {
                 indicatorView(isSelected: isSelected, reveal: reveal, isCorrect: isCorrect)
-                Spacer(minLength: 0)
-                VStack(alignment: .trailing, spacing: 6) {
-                    if let o = answer.original, !o.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(o)
-                            .font(ArabicTypography.swiftUIFont(size: 28))
-                            .foregroundStyle(Color.primary)
-                            .multilineTextAlignment(.trailing)
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                    }
+                if let o = answer.original, !o.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(o)
+                        .font(ArabicTypography.swiftUIFont(size: 28))
+                        .foregroundStyle(Color.primary)
+                        .multilineTextAlignment(.trailing)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                } else {
+                    Spacer(minLength: 0)
                 }
             }
+            .environment(\.layoutDirection, .leftToRight)
             .padding(12)
             .frame(maxWidth: .infinity)
             .background(bg)
@@ -2248,6 +2453,226 @@ private struct LiveWaveformRow: View {
     }
 }
 
+// MARK: - Chapter layer block tiles (bottom bar)
+
+/// Quantized horizontal scroll metrics so `onScrollGeometryChange` does not thrash the view tree.
+private struct BlockBarHScrollSnapshot: Equatable {
+    let contentW: Int
+    let visibleW: Int
+    /// Offset snapped to reduce update frequency while scrolling.
+    let offsetQ: Int
+
+    static func from(_ geo: ScrollGeometry) -> Self {
+        let cw = Int(geo.contentSize.width.rounded())
+        let vw = Int(geo.containerSize.width.rounded())
+        let step = 8
+        let ox = Int((geo.contentOffset.x / CGFloat(step)).rounded()) * step
+        return Self(contentW: cw, visibleW: vw, offsetQ: ox)
+    }
+
+    var overflow: Bool { contentW > visibleW + 2 }
+    var maxOffset: CGFloat {
+        CGFloat(max(0, contentW - visibleW))
+    }
+    var offsetClamped: CGFloat {
+        min(max(0, CGFloat(offsetQ)), maxOffset)
+    }
+    var scrollProgress: CGFloat {
+        maxOffset > 0 ? min(1, offsetClamped / maxOffset) : 0
+    }
+    /// Fraction of content visible in the viewport (0…1).
+    var visibleFraction: CGFloat {
+        guard contentW > 0 else { return 1 }
+        return min(1, CGFloat(visibleW) / CGFloat(contentW))
+    }
+    var showLeadingFade: Bool { overflow && offsetClamped > 6 }
+    var showTrailingFade: Bool { overflow && (maxOffset - offsetClamped) > 6 }
+}
+
+private struct ChapterLayerBlockBottomBar: View {
+    let tiles: [ChapterLayerBlockTileSource]
+    var isBookmarked: (ChapterLayerBlockTileSource) -> Bool = { _ in false }
+    var onToggleBookmark: ((ChapterLayerBlockTileSource) -> Void)? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.layoutDirection) private var layoutDirection
+    @EnvironmentObject private var appSettings: AppSettings
+    @State private var scrollSnapshot = BlockBarHScrollSnapshot(contentW: 0, visibleW: 0, offsetQ: 0)
+
+    private var mainLineSize: CGFloat { appSettings.contentFontSize }
+    private var subLineSize: CGFloat { max(11, appSettings.contentFontSize * 0.72) }
+    /// Keep all tiles visually aligned while allowing width to follow text length.
+    private var tileHeight: CGFloat { max(86, appSettings.contentFontSize * 3.0) }
+
+    var body: some View {
+        let snap = scrollSnapshot
+        let effectiveProgress: CGFloat = {
+            if layoutDirection == .rightToLeft { return 1 - snap.scrollProgress }
+            return snap.scrollProgress
+        }()
+        /// Thumb on track: geometry progress and visual “reading” edge disagree for this horizontal strip; invert so the highlight matches the word row.
+        let trackThumbProgress = 1 - effectiveProgress
+        let moreOnLeadingSide = layoutDirection == .rightToLeft ? snap.showTrailingFade : snap.showLeadingFade
+        let moreOnTrailingSide = layoutDirection == .rightToLeft ? snap.showLeadingFade : snap.showTrailingFade
+
+        VStack(spacing: 0) {
+            // `fixedSize(vertical: true)` keeps the row only as tall as the tiles; otherwise the bar stretches and centers content.
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .center, spacing: 12) {
+                    ForEach(tiles, id: \.self) { tile in
+                        tileCell(tile: tile)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+            }
+            .onScrollGeometryChange(for: BlockBarHScrollSnapshot.self, of: BlockBarHScrollSnapshot.from) { _, new in
+                scrollSnapshot = new
+            }
+            .fixedSize(horizontal: false, vertical: true)
+
+            if snap.overflow {
+                scrollPositionTrack(progress: trackThumbProgress, visibleFraction: snap.visibleFraction)
+                    .padding(.top, 4)
+                    .padding(.horizontal, 32)
+                    .padding(.bottom, 4)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Word list scroll position")
+                    .accessibilityValue(
+                        scrollAccessibilityValue(
+                            progress: trackThumbProgress,
+                            moreLeading: moreOnLeadingSide,
+                            moreTrailing: moreOnTrailingSide
+                        )
+                    )
+            }
+        }
+        .background(blockBarBackground)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Color.black.opacity(colorScheme == .dark ? 0.2 : 0.06))
+                .frame(height: 1)
+        }
+    }
+
+    private func scrollAccessibilityValue(progress: CGFloat, moreLeading: Bool, moreTrailing: Bool) -> String {
+        let pct = Int((progress * 100).rounded())
+        switch (moreLeading, moreTrailing) {
+        case (true, true):
+            return "\(pct) percent along the list, more words on both sides"
+        case (true, false):
+            return "\(pct) percent along the list, more words toward the start"
+        case (false, true):
+            return "\(pct) percent along the list, more words toward the end"
+        case (false, false):
+            return "\(pct) percent along the list"
+        }
+    }
+
+    private func scrollPositionTrack(progress: CGFloat, visibleFraction: CGFloat) -> some View {
+        let trackFill = colorScheme == .dark
+            ? Color.white.opacity(0.14)
+            : Color.black.opacity(0.1)
+        let thumbFill = colorScheme == .dark
+            ? Color.white.opacity(0.42)
+            : Color.black.opacity(0.28)
+
+        return GeometryReader { geo in
+            let trackW = geo.size.width
+            let thumbW = max(28, trackW * visibleFraction)
+            let travel = max(0, trackW - thumbW)
+            let x = travel * progress
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(trackFill)
+                    .frame(height: 3)
+                Capsule(style: .continuous)
+                    .fill(thumbFill)
+                    .frame(width: thumbW, height: 3)
+                    .offset(x: x)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        }
+        .frame(height: 3)
+    }
+
+    private var blockBarBackgroundColor: Color {
+        colorScheme == .dark
+            ? Color(white: 0.11)
+            : Color.white.opacity(0.92)
+    }
+
+    private var blockBarBackground: some View {
+        blockBarBackgroundColor
+    }
+
+    private var tileBorderColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.55, green: 0.52, blue: 0.92).opacity(0.55)
+            : Color(red: 0.45, green: 0.42, blue: 0.88).opacity(0.45)
+    }
+
+    @ViewBuilder
+    private func tileCell(tile: ChapterLayerBlockTileSource) -> some View {
+        let bookmarked = isBookmarked(tile)
+        VStack(spacing: 6) {
+            HStack {
+                Spacer(minLength: 0)
+                Button {
+                    onToggleBookmark?(tile)
+                } label: {
+                    Image(systemName: bookmarked ? "bookmark.fill" : "bookmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(colorScheme == .dark ? Color.white : AppTheme.textPrimary)
+                        .frame(width: 24, height: 24)
+                        .background(colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.05))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(bookmarked ? "Remove bookmark" : "Add bookmark")
+            }
+            Text(tile.main)
+                .font(ArabicTypography.swiftUIFont(size: mainLineSize).weight(.semibold))
+                .foregroundStyle(colorScheme == .dark ? Color.white : AppTheme.textPrimary)
+                .multilineTextAlignment(.center)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+                .fixedSize(horizontal: true, vertical: false)
+            if let sub = tile.sub, !sub.isEmpty {
+                Text(sub)
+                    .font(.system(size: subLineSize, weight: .medium))
+                    .foregroundStyle(AppTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+                    .fixedSize(horizontal: true, vertical: false)
+            } else {
+                Text(" ")
+                    .font(.system(size: subLineSize, weight: .medium))
+                    .lineLimit(1)
+                    .hidden()
+            }
+        }
+        .frame(height: tileHeight, alignment: .center)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(
+            LinearGradient(
+                colors: colorScheme == .dark
+                    ? [Color(white: 0.16), Color(white: 0.12)]
+                    : [Color.white, Color(white: 0.97)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(tileBorderColor, lineWidth: 1)
+        )
+        .shadow(color: Color(red: 0.35, green: 0.3, blue: 0.75).opacity(colorScheme == .dark ? 0.35 : 0.18), radius: 8, y: 3)
+    }
+}
+
 // MARK: - Layer rendering (read-only, default layer)
 
 private enum LayerItemGroup: Identifiable {
@@ -2288,6 +2713,7 @@ private func groupedItems(_ items: [ChapterLayerItem]) -> [LayerItemGroup] {
 struct DefaultLayerContentView: View {
     let items: [ChapterLayerItem]
     let sublayerSelection: String?
+    @Binding var selectedLayerItemId: Int?
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var appSettings: AppSettings
 
@@ -2298,9 +2724,17 @@ struct DefaultLayerContentView: View {
                 Group {
                     switch group {
                     case .inline(let parts):
-                        InlineLayerRow(items: parts, sublayerSelection: sublayerSelection)
+                        InlineLayerRow(
+                            items: parts,
+                            sublayerSelection: sublayerSelection,
+                            selectedLayerItemId: $selectedLayerItemId
+                        )
                     case .single(let item):
-                        LayerSingleItemView(item: item, sublayerSelection: sublayerSelection)
+                        LayerSingleItemView(
+                            item: item,
+                            sublayerSelection: sublayerSelection,
+                            selectedLayerItemId: $selectedLayerItemId
+                        )
                     }
                 }
                 // SwiftUI often skips updating the first row when font changes without a new identity;
@@ -2318,17 +2752,29 @@ struct DefaultLayerContentView: View {
 private struct InlineLayerRow: View {
     let items: [ChapterLayerItem]
     let sublayerSelection: String?
+    @Binding var selectedLayerItemId: Int?
     @EnvironmentObject private var appSettings: AppSettings
 
     var body: some View {
         InlineFlowLayout(horizontalSpacing: 0, verticalSpacing: 0) {
             ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                HintToggleItem(hint: item.resolvedHint(sublayerSelection: sublayerSelection), mode: .inline) {
+                let onExpandTap = chapterLayerItemExclusiveExpandTap(
+                    item: item,
+                    sublayerSelection: sublayerSelection,
+                    expandedLayerItemId: $selectedLayerItemId
+                )
+                HintToggleItem(
+                    hint: item.resolvedHint(sublayerSelection: sublayerSelection),
+                    mode: .inline,
+                    isHintExpanded: selectedLayerItemId == item.id && itemHasResolvedHint(item, sublayerSelection: sublayerSelection),
+                    onExpandTap: onExpandTap
+                ) {
                     InlineSegmentText(
                         html: item.resolvedBody(sublayerSelection: sublayerSelection),
                         addTrailingSpace: idx != items.count - 1
                     )
                 }
+                .contentShape(Rectangle())
                 .id(idx == 0 ? "first-inline-\(item.id)-\(Int(appSettings.contentFontSize))-sl-\(sublayerSelection ?? "_")" : "inline-\(item.id)")
             }
         }
@@ -2339,11 +2785,21 @@ private struct InlineLayerRow: View {
 private struct LayerSingleItemView: View {
     let item: ChapterLayerItem
     let sublayerSelection: String?
+    @Binding var selectedLayerItemId: Int?
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var appSettings: AppSettings
 
     var body: some View {
-        HintToggleItem(hint: item.resolvedHint(sublayerSelection: sublayerSelection), mode: .block) {
+        HintToggleItem(
+            hint: item.resolvedHint(sublayerSelection: sublayerSelection),
+            mode: .block,
+            isHintExpanded: selectedLayerItemId == item.id && itemHasResolvedHint(item, sublayerSelection: sublayerSelection),
+            onExpandTap: chapterLayerItemExclusiveExpandTap(
+                item: item,
+                sublayerSelection: sublayerSelection,
+                expandedLayerItemId: $selectedLayerItemId
+            )
+        ) {
             Group {
                 switch item.style {
                 case "header":
@@ -2384,10 +2840,35 @@ private struct LayerSingleItemView: View {
                 }
             }
         }
+        .contentShape(Rectangle())
     }
 
     private var quoteBackground: Color {
         colorScheme == .dark ? Color.white.opacity(0.12) : AppTheme.searchFieldGray.opacity(0.85)
+    }
+}
+
+private func itemHasResolvedHint(_ item: ChapterLayerItem, sublayerSelection: String?) -> Bool {
+    let t = item.resolvedHint(sublayerSelection: sublayerSelection)?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return !t.isEmpty
+}
+
+/// Single expanded row: tap opens this item (closes any other); tap again closes. Drives hint visibility and block bar together.
+private func chapterLayerItemExclusiveExpandTap(
+    item: ChapterLayerItem,
+    sublayerSelection: String?,
+    expandedLayerItemId: Binding<Int?>
+) -> (() -> Void)? {
+    let hasHint = itemHasResolvedHint(item, sublayerSelection: sublayerSelection)
+    let hasBlocks = item.hasDisplayableChapterBlocks
+    guard hasHint || hasBlocks else { return nil }
+    return {
+        if expandedLayerItemId.wrappedValue == item.id {
+            expandedLayerItemId.wrappedValue = nil
+        } else {
+            expandedLayerItemId.wrappedValue = item.id
+        }
     }
 }
 
@@ -2411,44 +2892,43 @@ private struct HintToggleItem<Content: View>: View {
 
     let hint: String?
     let mode: Mode
+    /// Parent-controlled: this row is the one expanded and it has a non-empty hint.
+    var isHintExpanded: Bool = false
+    /// Toggle exclusive expansion (hint + block bar) when the row has a hint and/or chapter blocks.
+    var onExpandTap: (() -> Void)? = nil
     @ViewBuilder let content: () -> Content
 
-    @State private var showHint = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: mode == .inline ? 2 : 8) {
-            content()
-                .frame(maxWidth: mode == .block ? .infinity : nil, alignment: .leading)
-                .padding(hasHint ? (mode == .block ? 10 : 2) : 0)
-                .background {
-                    if hasHint, showHint {
-                        RoundedRectangle(cornerRadius: mode == .block ? 8 : 4, style: .continuous)
-                            .fill(hintActiveHighlightBackground)
+            hintInteractiveContent(
+                content()
+                    .frame(maxWidth: mode == .block ? .infinity : nil, alignment: .leading)
+                    .padding(hasHint ? (mode == .block ? 10 : 2) : 0)
+                    .background {
+                        if hasHint, isHintExpanded {
+                            RoundedRectangle(cornerRadius: mode == .block ? 8 : 4, style: .continuous)
+                                .fill(hintActiveHighlightBackground)
+                        }
                     }
-                }
-                .overlay(alignment: .bottomLeading) {
-                    if hasHint, !showHint {
-                        DashedUnderline()
-                            .stroke(
-                                hintUnderlineColor,
-                                style: StrokeStyle(lineWidth: underlineLineWidth, lineCap: .round, dash: [3, 6])
-                            )
-                            .frame(height: 6)
-                            .padding(.horizontal, mode == .block ? 10 : 2)
-                            .offset(y: mode == .block ? 8 : 4)
-                            .shadow(color: hintUnderlineColor.opacity(colorScheme == .dark ? 0.08 : 0.22), radius: 0.4, x: 0, y: 0.4)
+                    .overlay(alignment: .bottomLeading) {
+                        if hasHint, !isHintExpanded {
+                            DashedUnderline()
+                                .stroke(
+                                    hintUnderlineColor,
+                                    style: StrokeStyle(lineWidth: underlineLineWidth, lineCap: .round, dash: [3, 6])
+                                )
+                                .frame(height: 6)
+                                .padding(.horizontal, mode == .block ? 10 : 2)
+                                .offset(y: mode == .block ? 8 : 4)
+                                .shadow(color: hintUnderlineColor.opacity(colorScheme == .dark ? 0.08 : 0.22), radius: 0.4, x: 0, y: 0.4)
+                        }
                     }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    guard hasHint else { return }
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showHint.toggle()
-                    }
-                }
+                    .contentShape(Rectangle())
+            )
 
-            if showHint, let normalizedHint {
+            if isHintExpanded, let normalizedHint {
                 Text(normalizedHint)
                     .font(.body)
                     .foregroundStyle(hintTextColor)
@@ -2471,6 +2951,19 @@ private struct HintToggleItem<Content: View>: View {
 
     private var hasHint: Bool {
         normalizedHint != nil
+    }
+
+    @ViewBuilder
+    private func hintInteractiveContent<Inner: View>(_ inner: Inner) -> some View {
+        if let onExpandTap {
+            inner.onTapGesture {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    onExpandTap()
+                }
+            }
+        } else {
+            inner
+        }
     }
 
     private var hintExpandedBackground: Color {

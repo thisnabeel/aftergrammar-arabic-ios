@@ -12,7 +12,13 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             BooksRootView()
-                .background(NavigationInteractivePopDisabler())
+                .background {
+                    // Previews run in a minimal host; walking UIKit nav / window state here often causes
+                    // `FailedToLaunchAppError` / launchd spawn failures (see XCODE_RUNNING_FOR_* env).
+                    if !XcodeHostEnvironment.isSwiftUIPreviewHost {
+                        NavigationInteractivePopDisabler()
+                    }
+                }
         }
     }
 }
@@ -163,4 +169,20 @@ extension NavigationInteractivePopDisabler.Coordinator: UIGestureRecognizerDeleg
     ContentView()
         .environmentObject(AppSettings())
         .environmentObject(SubscriptionStore())
+        .environmentObject(LocalBookmarksStore())
+}
+
+#Preview("Light") {
+    ContentView()
+        .environmentObject(AppSettings())
+        .environmentObject(SubscriptionStore())
+        .environmentObject(LocalBookmarksStore())
+}
+
+#Preview("Dark") {
+    ContentView()
+        .environmentObject(AppSettings())
+        .environmentObject(SubscriptionStore())
+        .environmentObject(LocalBookmarksStore())
+        .preferredColorScheme(.dark)
 }
